@@ -1,342 +1,283 @@
 #!/usr/bin/env python3
+"""High level helpers around the Dynamixel command interface."""
 
-import rospy
-from sensor_msgs.msg import JointState
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-from dynamixel_workbench_msgs.msg import DynamixelState, DynamixelStateList
-from dynamixel_workbench_msgs.srv import DynamixelCommand, DynamixelCommandRequest
-from std_msgs.msg import Header
+from __future__ import annotations
+
+from typing import List, Optional, Sequence
+
 import numpy as np
+import rospy
+from dynamixel_workbench_msgs.msg import DynamixelStateList
+from dynamixel_workbench_msgs.srv import DynamixelCommand, DynamixelCommandRequest
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Header
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
-class AbelMove(object):
-    def __init__(self):
-        # We subscribe to the joint states to have info of the system (joints)
-        self.joint_states_topic_name = '/dynamixel_workbench/joint_states'
 
-        # We subscribe to the dynamixel state to have info of the system (motors)
-        self.dynamixel_state_topic_name = '/dynamixel_workbench/dynamixel_state'
-        sub = rospy.Subscriber(self.joint_states_topic_name, JointState, self.joint_states_callback)
-        sub_dynamixel = rospy.Subscriber(self.dynamixel_state_topic_name, DynamixelStateList, self.get_motor)
+class AbelMove:
+    """Encapsulates the basic motion primitives for the Abel robot."""
 
-        # We start the Publisher for the positions of the joints
-        self.goal_dynamixel_position_publisher = rospy.Publisher('/dynamixel_workbench/joint_trajectory', JointTrajectory, queue_size=100)
+    JOINT_NAMES: Sequence[str] = (
+        "neck_1",
+        "neck_2",
+        "neck_3",
+        "neck_4",
+        "neck_5",
+        "shoulder_l1",
+        "shoulder_l2",
+        "biceps_l",
+        "elbow_l",
+        "forearm_l",
+        "shoulder_r1",
+        "shoulder_r2",
+        "biceps_r",
+        "elbow_r",
+        "forearm_r",
+    )
+    ARM_MOTOR_IDS: Sequence[int] = tuple(range(6, 16))
+    NECK_MOTOR_IDS: Sequence[int] = tuple(range(1, 6))
 
-        # Wait for the service client /joint_command to be running
+    def __init__(self) -> None:
+        self._joint_states_topic = "/dynamixel_workbench/joint_states"
+        self._dynamixel_state_topic = "/dynamixel_workbench/dynamixel_state"
+
+        self._joint_states_msg: Optional[JointState] = None
+        self._dynamixel_state_msg: Optional[DynamixelStateList] = None
+
+        rospy.Subscriber(self._joint_states_topic, JointState, self.joint_states_callback)
+        rospy.Subscriber(self._dynamixel_state_topic, DynamixelStateList, self.get_motor)
+
+        self.goal_dynamixel_position_publisher = rospy.Publisher(
+            "/dynamixel_workbench/joint_trajectory", JointTrajectory, queue_size=100
+        )
+
         joint_command_service_name = "/dynamixel_workbench/dynamixel_command"
         rospy.wait_for_service(joint_command_service_name)
+        self.joint_command_service = rospy.ServiceProxy(joint_command_service_name, DynamixelCommand)
 
-        # Create the connection to the service
-        self.joint_command_service = rospy.ServiceProxy(joint_command_service_name, DynamixelCommand)        
+    # ------------------------------------------------------------------
+    # ROS callbacks
+    def joint_states_callback(self, msg: JointState) -> None:
+        """Store the latest joint state message."""
 
-    def joint_states_callback(self,msg):
+        self._joint_states_msg = msg
+
+    def get_motor(self, msg: DynamixelStateList) -> DynamixelStateList:
+        """Store the latest motor state list and return it for inspection."""
+
+        self._dynamixel_state_msg = msg
+        return msg
+
+    # ------------------------------------------------------------------
+    # Query helpers
+    @property
+    def joint_states_msg(self) -> JointState:
+        """Return the most recent joint state message.
+
+        Raises
+        ------
+        RuntimeError
+            If no message has been received yet.
         """
-        rosmsg show sensor_msgs/JointState
-            std_msgs/Header header
-              uint32 seq
-              time stamp
-              string frame_id
-            string[] name
-            float64[] position
-            float64[] velocity
-            float64[] effort
 
-        :param msg:
-        :return:
-        """
-        self.joint_states_msg = msg
+        if self._joint_states_msg is None:
+            raise RuntimeError("Joint state information is not available yet.")
+        return self._joint_states_msg
 
+    def get_joint_names(self) -> Sequence[str]:
+        """Return the joint names published by the hardware."""
 
-    def min_jerk(self, setpoint, frequency, move_time):
-        current = np.array(self.joint_states_msg.position)
-        timefreq = int(move_time * frequency)
+        return tuple(self.joint_states_msg.name)
 
-        trajectory = []
-        trajectory_derivative = []
+    # ------------------------------------------------------------------
+    # Motion primitives
+    def min_jerk(self, setpoint: Sequence[float], frequency: float, move_time: float) -> None:
+        """Generate and publish a minimum-jerk trajectory."""
 
-        rospy.logwarn("Min_Jerk trajectory generation...")
-    
-        for time in range(1, timefreq):
-            trajectory.append(
-                current + (setpoint - current) *
-                (10.0 * (time/timefreq)**3
-                - 15.0 * (time/timefreq)**4
-                + 6.0 * (time/timefreq)**5))
+        current = np.array(self.joint_states_msg.position, dtype=float)
+        target = np.array(setpoint, dtype=float)
+        timefreq = max(int(move_time * frequency), 1)
 
+        trajectory: List[np.ndarray] = []
+        trajectory_derivative: List[np.ndarray] = []
+
+        rospy.logdebug("Generating minimum-jerk trajectory")
+
+        for time_index in range(1, timefreq):
+            scale = time_index / timefreq
+            coeff = (
+                10.0 * scale**3
+                - 15.0 * scale**4
+                + 6.0 * scale**5
+            )
+            derivative_coeff = (
+                30.0 * scale**2
+                - 60.0 * scale**3
+                + 30.0 * scale**4
+            )
+            trajectory.append(current + (target - current) * coeff)
             trajectory_derivative.append(
-                frequency * (1.0/timefreq) * (setpoint - current) *
-                (30.0 * (time/timefreq)**2.0
-                - 60.0 * (time/timefreq)**3.0
-                + 30.0 * (time/timefreq)**4.0))
+                frequency * (1.0 / timefreq) * (target - current) * derivative_coeff
+            )
 
+        msg = JointTrajectory()
+        msg.header = Header(stamp=rospy.Time.now())
+        msg.joint_names = list(self.JOINT_NAMES)
 
-        joints_str = JointTrajectory()
-        joints_str.header = Header()
-        joints_str.header.stamp = rospy.Time.now()
-        joints_str.joint_names = ['neck_1',      'neck_2',      'neck_3',   'neck_4',  'neck_5',
-                                  'shoulder_l1', 'shoulder_l2', 'biceps_l', 'elbow_l', 'forearm_l', 
-                                  'shoulder_r1', 'shoulder_r2', 'biceps_r', 'elbow_r', 'forearm_r' ]
+        rospy.logdebug("Publishing %d trajectory waypoints", len(trajectory))
 
-        rospy.logwarn("Waypoints generation...")
-    
-        #Adding the point to the points list
-        for i in range(1, timefreq-1):
+        for index in range(1, timefreq - 1):
             point = JointTrajectoryPoint()
-            point.positions = np.around(trajectory[i], 2)
+            point.positions = np.around(trajectory[index], 4).tolist()
+            point.velocities = np.around(trajectory_derivative[index], 4).tolist()
+            point.time_from_start = rospy.Duration(move_time)
+            msg.points.append(point)
 
-            rospy.loginfo(point.positions)
+        self.goal_dynamixel_position_publisher.publish(msg)
+        rospy.loginfo("Minimum-jerk trajectory published with %d points", len(msg.points))
 
-            point.velocities = np.around(trajectory_derivative[i],2)
+    def move_all_joints(self, point: JointTrajectoryPoint) -> None:
+        """Publish a single waypoint for the provided joint configuration."""
 
-            rospy.loginfo(point.velocities)
+        msg = JointTrajectory()
+        msg.header = Header(stamp=rospy.Time.now())
+        msg.joint_names = list(self.JOINT_NAMES)
+        msg.points.append(point)
+        self.goal_dynamixel_position_publisher.publish(msg)
 
-            point.time_from_start = rospy.Duration(move_time)      ##dipende da quanti punti prendiamo? testare
-            joints_str.points.append(point)
-            
-        self.goal_dynamixel_position_publisher.publish(joints_str)
+    def goal_all_joints(self, positions: Sequence[float]) -> None:
+        """Command each joint to the target position using the low level API."""
 
-        rospy.logwarn("Trajectory published!")
+        for joint_id, position in zip(self.ARM_MOTOR_IDS, positions):
+            self.move_one_joint(joint_id, position)
 
-        rospy.loginfo(joints_str)
+    # ------------------------------------------------------------------
+    # Dynamixel helpers
+    def move_one_joint(self, joint_id: int, position: float, unit: str = "rad") -> None:
+        """Send a goal position command to a single joint."""
 
+        request = DynamixelCommandRequest()
+        request.addr_name = "Goal_Position"
+        request.id = joint_id
+        request.value = position
+        result = self.joint_command_service(request)
+        rospy.logdebug("Commanded joint %s to %s %s. Result: %s", joint_id, position, unit, result)
 
-    def move_all_joints(self, point):
-        joints_str = JointTrajectory()
-        joints_str.header = Header()
-        joints_str.header.stamp = rospy.Time.now()
+    def send_command(self, motor_id: int, addr_name: str, value: int) -> None:
+        """Send a raw command through the Dynamixel interface."""
 
-        joints_str.joint_names = ['neck_1',      'neck_2',      'neck_3',   'neck_4',  'neck_5',
-                                  'shoulder_l1', 'shoulder_l2', 'biceps_l', 'elbow_l', 'forearm_l', 
-                                  'shoulder_r1', 'shoulder_r2', 'biceps_r', 'elbow_r', 'forearm_r' ]
-    
-        joints_str.points.append(point)
-        self.goal_dynamixel_position_publisher.publish(joints_str)
+        request = DynamixelCommandRequest()
+        request.id = motor_id
+        request.addr_name = addr_name
+        request.value = value
+        result = self.joint_command_service(request)
+        rospy.logdebug("Command %s/%s -> %s returned %s", motor_id, addr_name, value, result)
 
+    def set_joints_torque(self, state: int) -> None:
+        """Enable or disable torque for all arm joints."""
 
+        value = 1 if state == 1 else 0
+        for motor_id in self.ARM_MOTOR_IDS:
+            self.send_command(motor_id, "Torque_Enable", value)
 
-    def move_one_joint(self, joint_id, position, unit="rad"):
-        """
-        rossrv show dynamixel_workbench_msgs/DynamixelCommand
-            string command
+    def set_neck_torque(self, state: int) -> None:
+        """Enable or disable torque for all neck joints."""
 
-            uint8 id
-            string addr_name
-            int32 value
+        value = 1 if state == 1 else 0
+        for motor_id in self.NECK_MOTOR_IDS:
+            self.send_command(motor_id, "Torque_Enable", value)
 
-            ---
+    # ------------------------------------------------------------------
+    # Diagnostic helpers
+    def sort_joints(self) -> List[float]:
+        """Return the current joint positions ordered according to :data:`JOINT_NAMES`."""
 
-            bool comm_result
-
-        :param joint_id:
-        :param position:
-        :param units:
-        :return:
-        """
-        joint_cmd_req = DynamixelCommandRequest()
-        joint_cmd_req.addr_name = 'Goal_Position'
-        joint_cmd_req.id = joint_id
-        joint_cmd_req.value = position
-
-        result = self.joint_command_service(joint_cmd_req)
-        rospy.logwarn("move_one_joint went ok?="+str(result))
-
-    def goal_all_joints(self, positions):
-        for i in range(15):
-            self.move_one_joint(i, positions[i], "rad")
-
-
-    def send_command(self, id, addr_name, value):
-        """
-        rossrv show dynamixel_workbench_msgs/DynamixelCommand
-            string command
-
-            uint8 id
-            string addr_name
-            int32 value
-
-            ---
-
-            bool comm_result
-
-        :param joint_id:
-        :param position:
-        :param units:
-        :return:
-        """
-        cmd_req = DynamixelCommandRequest()
-        cmd_req.id = id
-        cmd_req.addr_name = addr_name
-        cmd_req.value = value
-
-        result = self.joint_command_service(cmd_req)
-        rospy.logwarn("send_command went ok?= "+str(result))
-
-    def get_joint_names(self):
-        return self.joint_states_msg.name
-
-    def get_motor(self, msg):
-        self.get_motor_msg = msg
-        return(msg)
-
-    def set_joints_torque(self, state):
-        #Set 1 to enable the torque, 0 otherwise
-        if state == 1:
-            self.send_command(6, 'Torque_Enable', 1)
-            self.send_command(7, 'Torque_Enable', 1)
-            self.send_command(8, 'Torque_Enable', 1)
-            self.send_command(9, 'Torque_Enable', 1)
-            self.send_command(10, 'Torque_Enable', 1)
-            self.send_command(11, 'Torque_Enable', 1)
-            self.send_command(12, 'Torque_Enable', 1)
-            self.send_command(13, 'Torque_Enable', 1)
-            self.send_command(14, 'Torque_Enable', 1)
-            self.send_command(15, 'Torque_Enable', 1)
-        else:
-            self.send_command(6, 'Torque_Enable', 0)
-            self.send_command(7, 'Torque_Enable', 0)
-            self.send_command(8, 'Torque_Enable', 0)
-            self.send_command(9, 'Torque_Enable', 0)
-            self.send_command(10, 'Torque_Enable', 0)
-            self.send_command(11, 'Torque_Enable', 0)
-            self.send_command(12, 'Torque_Enable', 0)
-            self.send_command(13, 'Torque_Enable', 0)
-            self.send_command(14, 'Torque_Enable', 0)
-            self.send_command(15, 'Torque_Enable', 0)
-
-    def set_neck_torque(self, state):
-    #Set 1 to enable the torque, 0 otherwise
-        if state == 1:
-            self.send_command(1, 'Torque_Enable', 1 )
-            self.send_command(2, 'Torque_Enable', 1 )
-            self.send_command(3, 'Torque_Enable', 1 )
-            self.send_command(4, 'Torque_Enable', 1 )
-            self.send_command(5, 'Torque_Enable', 1 )
-        else:
-            self.send_command(1, 'Torque_Enable', 0 )
-            self.send_command(2, 'Torque_Enable', 0 )
-            self.send_command(3, 'Torque_Enable', 0 )
-            self.send_command(4, 'Torque_Enable', 0 )
-            self.send_command(5, 'Torque_Enable', 0 )
-
-    def sort_joints(self):
-        out = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         joints = list(self.joint_states_msg.position)
-        #neck
-        out[0] = joints[6]
-        out[1] = joints[7]
-        out[2] = joints[8]
-        out[3] = joints[9]
-        out[4] = joints[10]
-        
-        out[5] = joints[11]
-        out[6] = joints[12]
+        ordering = [6, 7, 8, 9, 10, 11, 12, 0, 2, 4, 13, 14, 1, 3, 5]
+        return [joints[index] for index in ordering]
 
-        out[7] =   joints[0]
-        out[8] =   joints[2]
-        out[9] =   joints[4]
-        out[10] =  joints[13]
-        out[11] =  joints[14]
-        out[12] =  joints[1]
-        out[13] =  joints[3]
-        out[14] =  joints[5]
+    def capture_position_arms(self, lag: float) -> None:
+        """Temporarily disable torque to manually capture a new arm pose."""
 
-        return out
-
-    ## spostare in move_abel_arms
-    def capture_position_arms(self, lag):
-        rospy.loginfo("Starting position acquisition...")
-        rospy.loginfo("In 3 sec the arms torques will be disabled, keep the arms in a safe position...")
+        rospy.loginfo("Preparing arm pose capture. Torques will be disabled in 3 seconds…")
         rospy.sleep(3)
         self.set_joints_torque(0)
-        #self.set_neck_torque(0)
-
-        rospy.loginfo("Now you have _lag_ seconds to create a pose...")
+        rospy.loginfo("Create the desired pose and hold it for %.1f seconds", lag)
         rospy.sleep(lag)
         self.set_joints_torque(1)
-        #self.set_neck_torque(1)
-
-        rospy.loginfo("The values of the joints (check ordering) are: ")    
         pose = self.sort_joints()
+        rospy.loginfo("Captured arm joints: %s", pose[5:15])
 
-        rospy.loginfo("joints = [shoulder_l1, shoulder_l2, biceps_l, elbow_l, forearm_l, shoulder_r1, shoulder_r2, biceps_r, elbow_r, forearm_r ]")
-        rospy.loginfo(pose[5:14])
+    def capture_position_neck(self, lag: float) -> None:
+        """Temporarily disable torque to manually capture a new neck pose."""
 
-    ## spostare in move_abel_neck
-    def capture_position_neck(self, lag):
-        rospy.loginfo("Starting position acquisition...")
-        rospy.loginfo("In 3 sec the neck torques will be disabled, keep the neck in a safe position...")
+        rospy.loginfo("Preparing neck pose capture. Torques will be disabled in 3 seconds…")
         rospy.sleep(3)
         self.set_neck_torque(0)
-
-        rospy.loginfo("Now you have _lag_ seconds to create a pose...")
+        rospy.loginfo("Create the desired neck pose and hold it for %.1f seconds", lag)
         rospy.sleep(lag)
         self.set_neck_torque(1)
-
-        rospy.loginfo("The values of the joints (check ordering) are: ")    
         pose = self.sort_joints()
+        rospy.loginfo("Captured neck joints: %s", pose[0:5])
 
-        rospy.loginfo("joints = [ neck_1, neck_2, neck_3, neck_4, neck_5]")
-        rospy.loginfo(pose[0:5])
+    # ------------------------------------------------------------------
+    # Parameter tuning helpers
+    def _validate_percentage(self, value: float) -> None:
+        if not 0 <= value <= 100:
+            raise ValueError("Values must be expressed as a percentage in the range [0, 100].")
 
-    def set_current(self, id, value):
-        """ Set the current_limit to change the maximum torque, single joint (0-100%)"""
-        m = float(2047/100)
-        if value>=0 and value<=100:
-            self.send_command(id, "Current_Limit", int(value * m) )
-        else:
-            rospy.loginfo("The value prompted for the current is outside the range 0-100...")
+    def set_current(self, motor_id: int, value: float) -> None:
+        """Set the current limit for a single joint expressed as a percentage."""
 
-    def set_joints_current(self, value):
-        """Set the current_limit for all the joints (0-100%)"""
-        if value>=0 and value<=100:
-            for i in range(6,16):
-                self.set_current(i, value)
-        else:
-            rospy.loginfo("The value prompted for the current is outside the range 0-100...")
+        self._validate_percentage(value)
+        scale = 2047 / 100
+        self.send_command(motor_id, "Current_Limit", int(value * scale))
 
-    def set_compliance(self, id, value):
-        """ Set the spring K value for PID control of the single joint with a value from 0-100%"""
-        m = 8
-        if value>=0 and value<=100:
-            self.send_command(id, "Position_P_Gain", int(value * m) )
-        else:
-            rospy.loginfo("The value prompted for the current is outside the range 0-100...")
+    def set_joints_current(self, value: float) -> None:
+        """Set the current limit for all arm joints."""
 
-    def set_joints_compliance(self, value):
-        """Set the spring K values for all the joints (0-100%)"""
-        if value>=0 and value<=100:
-            for i in range(6,16):
-                self.set_compliance(i, value)
-        else:
-            rospy.loginfo("The value prompted for the compliance is outside the range 0-100...")
+        self._validate_percentage(value)
+        for motor_id in self.ARM_MOTOR_IDS:
+            self.set_current(motor_id, value)
 
-    def set_velocity(self, id, value):
-        """Set the velocity limit for the single joint (0-100%)"""
-        m = 0.5
-        if value>=0 and value<=100:
-            self.send_command(id, "Profile_Velocity", int(value * m) )
-        else:
-            rospy.loginfo("The value prompted for the velocity is outside the range 0-100...")
+    def set_compliance(self, motor_id: int, value: float) -> None:
+        """Adjust the proportional gain for a single joint."""
 
-    def set_joints_velocity(self, value):
-        """Set the velocity limit for all the joints (0-100%)"""
-        if value>=0 and value<=100:
-            for i in range(6,16):
-                self.set_velocity(i, value)
-        else:
-            rospy.loginfo("The value prompted for the velocity is outside the range 0-100...")
+        self._validate_percentage(value)
+        scale = 8
+        self.send_command(motor_id, "Position_P_Gain", int(value * scale))
 
-    def set_acceleration(self, id, value):
-        """Set the acceleration limit for the single joint (0-100%)"""
-        m = 0.5
-        if value>=0 and value<=100:
-            self.send_command(id, "Profile_Acceleration", int(value * m) )
-        else:
-            rospy.loginfo("The value prompted for the acceleration is outside the range 0-100...")
+    def set_joints_compliance(self, value: float) -> None:
+        """Adjust the proportional gain for all arm joints."""
 
-    def set_joints_acceleration(self, value):
-        """Set the acceleration limit for all the joints (0-100%)"""
-        if value>=0 and value<=100:
-            for i in range(6,16):
-                self.set_acceleration(i, value)
-        else:
-            rospy.loginfo("The value prompted for the acceleration is outside the range 0-100...")
+        self._validate_percentage(value)
+        for motor_id in self.ARM_MOTOR_IDS:
+            self.set_compliance(motor_id, value)
+
+    def set_velocity(self, motor_id: int, value: float) -> None:
+        """Set the velocity limit for a single joint."""
+
+        self._validate_percentage(value)
+        scale = 0.5
+        self.send_command(motor_id, "Profile_Velocity", int(value * scale))
+
+    def set_joints_velocity(self, value: float) -> None:
+        """Set the velocity limit for all arm joints."""
+
+        self._validate_percentage(value)
+        for motor_id in self.ARM_MOTOR_IDS:
+            self.set_velocity(motor_id, value)
+
+    def set_acceleration(self, motor_id: int, value: float) -> None:
+        """Set the acceleration limit for a single joint."""
+
+        self._validate_percentage(value)
+        scale = 0.5
+        self.send_command(motor_id, "Profile_Acceleration", int(value * scale))
+
+    def set_joints_acceleration(self, value: float) -> None:
+        """Set the acceleration limit for all arm joints."""
+
+        self._validate_percentage(value)
+        for motor_id in self.ARM_MOTOR_IDS:
+            self.set_acceleration(motor_id, value)
